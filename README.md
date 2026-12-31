@@ -17,6 +17,8 @@ Built with Python, GTK4/libadwaita and GStreamer. Camera controls go through sta
 - **Position presets.** Four slots that save and recall pan, tilt and zoom.
 - **Focus and image.** Autofocus, manual focus, brightness, contrast, saturation, sharpness, hue, white balance and anti-flicker, with a Reset button.
 - **Snapshots.** Saves full-resolution JPEGs to `~/Pictures/Link2`, optionally mirrored.
+- **Video recording.** Records MP4 (H.264, with sound from your default microphone) at the current resolution, to the same folder as snapshots. The resolution and virtual camera switch are locked while recording.
+- **Hideable settings panel.** Hide the whole panel for a clean preview; photo, video, mirror and resolution controls stay in the header bar.
 - **Virtual camera.** Re-publishes the (optionally mirrored) picture as a `Link2Cam` webcam for Zoom, Meet, OBS or a browser. This also lets the app and a video call use the camera at the same time.
 
 ### Keyboard shortcuts
@@ -29,6 +31,8 @@ Built with Python, GTK4/libadwaita and GStreamer. Camera controls go through sta
 | `1`–`4` | Recall preset |
 | `T` | Toggle tracking |
 | `S` | Snapshot |
+| `R` | Start / stop recording |
+| `F9` | Show / hide settings panel |
 | `M` | Mirror preview |
 
 ## Requirements
@@ -38,6 +42,9 @@ Tested on Ubuntu with kernel 7.0 and Python 3.14. Any recent distro with GTK4 an
 ```bash
 sudo apt install v4l-utils python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
     gir1.2-gstreamer-1.0 gstreamer1.0-plugins-good gstreamer1.0-gtk4
+
+# for video recording
+sudo apt install gstreamer1.0-plugins-ugly gstreamer1.0-libav
 ```
 
 ## Install and run
