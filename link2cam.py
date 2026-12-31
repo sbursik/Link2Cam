@@ -296,6 +296,88 @@ def scale_row(title, lo, hi, step, value, on_change, subtitle=None):
     return row, adj, scale
 
 
+# --------------------------------------------------------------------------- video recording
+
+class Recorder:
+    """Encodes camera JPEG frames plus the default microphone to an MP4 (H.264 + AAC).
+
+    Runs in its own pipeline so it can be started and finalised without disturbing the preview.
+    on_done(path, error) is called on the main loop once the file is closed; error is None on success.
+    """
+    ELEMENTS = {"x264enc": "gstreamer1.0-plugins-ugly", "avenc_aac": "gstreamer1.0-libav",
+                "autoaudiosrc": "gstreamer1.0-plugins-good", "mp4mux": "gstreamer1.0-plugins-good"}
+
+    @classmethod
+    def missing_packages(cls):
+        return sorted({pkg for el, pkg in cls.ELEMENTS.items() if not Gst.ElementFactory.find(el)})
+
+    def __init__(self, path, mode, mirror, on_done, on_warning):
+        w, h, fps = mode
+        self.path, self.on_done, self.on_warning = path, on_done, on_warning
+        self.started = time.monotonic()
+        self.stopping = False
+        self.timeout = 0
+        kbps = w * h * fps // 5000  # ceiling only; quality mode normally stays well below it
+        self.pipeline = Gst.parse_launch(
+            "appsrc name=frames is-live=true do-timestamp=true format=time max-buffers=30 max-bytes=0 "
+            f"leaky-type=downstream caps=image/jpeg,width={w},height={h},framerate={fps}/1 ! "
+            f"jpegdec ! videoconvert n-threads=4 ! videoflip method={'horizontal-flip' if mirror else 'none'} ! "
+            "video/x-raw,format=I420,colorimetry=bt709 ! queue ! "
+            f"x264enc pass=qual quantizer=21 bitrate={kbps} speed-preset=veryfast tune=zerolatency "
+            f"key-int-max={fps * 2} ! queue ! mux. "
+            "autoaudiosrc name=mic ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! "
+            "audioconvert ! audioresample ! audio/x-raw,rate=48000 ! avenc_aac bitrate=160000 ! queue ! mux. "
+            "mp4mux name=mux ! filesink name=file")
+        self.pipeline.get_by_name("file").set_property("location", path)
+        self.src = self.pipeline.get_by_name("frames")
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::eos", lambda *_: self._finish(None))
+        bus.connect("message::error", lambda _b, m: self._finish(m.parse_error()[0].message))
+        bus.connect("message::warning", self._on_warning)
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def push(self, sample):
+        """Called from the preview's streaming thread."""
+        if self.stopping:
+            return
+        buf = sample.get_buffer().copy_deep()  # don't hold on to the camera's own buffers
+        buf.pts = buf.dts = Gst.CLOCK_TIME_NONE  # let appsrc stamp it with this pipeline's clock
+        self.src.emit("push-buffer", buf)
+
+    def _on_warning(self, _bus, msg):
+        # autoaudiosrc falls back to silence when there is no usable microphone.
+        if msg.src and msg.src.get_name() == "mic":
+            self.on_warning("No microphone found — recording without sound")
+
+    def stop(self):
+        if not self.stopping:
+            self.stopping = True
+            self.pipeline.send_event(Gst.Event.new_eos())
+            self.timeout = GLib.timeout_add_seconds(10, self._finish, "Timed out while closing the file")
+
+    def stop_and_wait(self):
+        """Blocking stop for application exit, so the MP4 index still gets written."""
+        self.stop()
+        if self.pipeline:
+            msg = self.pipeline.get_bus().timed_pop_filtered(
+                10 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+            ok = msg and msg.type == Gst.MessageType.EOS
+            self._finish(None if ok else "Could not close the file")
+
+    def _finish(self, error):
+        if self.pipeline:
+            self.stopping = True
+            if self.timeout:
+                GLib.source_remove(self.timeout)
+                self.timeout = 0
+            self.pipeline.get_bus().remove_signal_watch()
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+            self.on_done(self.path, error)
+        return False
+
+
 # --------------------------------------------------------------------------- main window
 
 class Link2Window(Adw.ApplicationWindow):
@@ -306,6 +388,7 @@ class Link2Window(Adw.ApplicationWindow):
         self.cfg = load_config()
         self.pipeline = None
         self.snap_sink = None
+        self.recorder = None
         self.flip = None
         self.ctrls = list_controls(dev)
         self.modes = list_mjpeg_modes(dev) or [(1920, 1080, 30)]
@@ -332,7 +415,9 @@ class Link2Window(Adw.ApplicationWindow):
         toolbar.add_top_bar(self._build_header())
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, shrink_end_child=False, resize_end_child=False)
         paned.set_start_child(self._build_preview())
-        paned.set_end_child(self._build_sidebar())
+        self.sidebar = self._build_sidebar()
+        self.sidebar.set_visible(self.panel_btn.get_active())
+        paned.set_end_child(self.sidebar)
         paned.set_position(860)
         toolbar.set_content(paned)
         self.toasts.set_child(toolbar)
@@ -379,6 +464,22 @@ class Link2Window(Adw.ApplicationWindow):
         self.mode_drop.connect("notify::selected", lambda *_: self.start_pipeline())
         header.pack_start(self.mode_drop)
 
+        # These stay in the header so they are reachable with the settings panel hidden.
+        self.panel_btn = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic",
+                                          tooltip_text="Show settings panel (F9)",
+                                          active=self.cfg.get("panel", True))
+        self.panel_btn.connect("toggled", self._on_panel)
+        header.pack_end(self.panel_btn)
+
+        rec_box = Gtk.Box(spacing=6)
+        self.rec_icon = Gtk.Image(icon_name="media-record-symbolic")
+        self.rec_time = Gtk.Label(visible=False, css_classes=["numeric"])
+        rec_box.append(self.rec_icon)
+        rec_box.append(self.rec_time)
+        self.rec_btn = Gtk.Button(child=rec_box, tooltip_text="Record video (R)")
+        self.rec_btn.connect("clicked", lambda *_: self.toggle_recording())
+        header.pack_end(self.rec_btn)
+
         snap = Gtk.Button(icon_name="camera-photo-symbolic", tooltip_text="Take snapshot (S)")
         snap.add_css_class("suggested-action")
         snap.connect("clicked", lambda *_: self.snapshot())
@@ -390,10 +491,14 @@ class Link2Window(Adw.ApplicationWindow):
         self.mirror_btn = mirror
         header.pack_end(mirror)
 
-        folder = Gtk.Button(icon_name="folder-pictures-symbolic", tooltip_text="Open snapshot folder")
+        folder = Gtk.Button(icon_name="folder-pictures-symbolic", tooltip_text="Open photos and videos folder")
         folder.connect("clicked", self._open_snaps)
         header.pack_end(folder)
         return header
+
+    def _on_panel(self, btn):
+        self._set_cfg("panel", btn.get_active())
+        self.sidebar.set_visible(btn.get_active())
 
     # ---------------- preview
     def _build_preview(self):
@@ -415,7 +520,7 @@ class Link2Window(Adw.ApplicationWindow):
         save_config(self.cfg)
         desc = (
             f"v4l2src device={self.dev} ! image/jpeg,width={w},height={h},framerate={fps}/1 ! tee name=t "
-            "t. ! queue max-size-buffers=1 leaky=downstream ! appsink name=snap drop=true max-buffers=1 sync=false "
+            "t. ! queue max-size-buffers=4 leaky=downstream ! appsink name=snap drop=true max-buffers=1 sync=false "
             "t. ! queue max-size-buffers=2 leaky=downstream ! jpegdec ! tee name=raw "
             "raw. ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! "
             "videoflip name=flip ! gtk4paintablesink name=view sync=false "
@@ -439,6 +544,7 @@ class Link2Window(Adw.ApplicationWindow):
         self.flip = self.pipeline.get_by_name("flip")
         self.vflip = self.pipeline.get_by_name("vflip")
         self.snap_sink = self.pipeline.get_by_name("snap")
+        self.snap_sink.connect("new-sample", self._on_sample)
         self._apply_mirror()
         self._update_vcam_status()
         self.picture.set_paintable(self.pipeline.get_by_name("view").props.paintable)
@@ -449,6 +555,7 @@ class Link2Window(Adw.ApplicationWindow):
         self.pipeline.set_state(Gst.State.PLAYING)
 
     def stop_pipeline(self):
+        self.stop_recording()
         if self.pipeline:
             self.pipeline.get_bus().remove_signal_watch()
             self.pipeline.set_state(Gst.State.NULL)
@@ -516,6 +623,70 @@ class Link2Window(Adw.ApplicationWindow):
             with open(path, "wb") as f:
                 f.write(data)
         self.toast(f"Saved {os.path.basename(path)}")
+
+    # ---------------- recording
+    def toggle_recording(self):
+        if self.recorder:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    def start_recording(self):
+        if not self.pipeline or not self.snap_sink.get_property("last-sample"):
+            self.toast("No frame yet")
+            return
+        missing = Recorder.missing_packages()
+        if missing:
+            self.toast("Recording needs: sudo apt install " + " ".join(missing))
+            return
+        os.makedirs(SNAP_DIR, exist_ok=True)
+        path = os.path.join(SNAP_DIR, time.strftime("link2-%Y%m%d-%H%M%S.mp4"))
+        try:
+            self.recorder = Recorder(path, self.cfg["mode"], self.cfg.get("snap_mirror", False),
+                                     self._on_recorded, self.toast)
+        except GLib.Error as e:
+            self.toast(f"Could not start recording: {e.message}")
+            return
+        self.snap_sink.set_property("emit-signals", True)
+        self._set_recording_ui(True)
+        self._tick_recording()
+        self.rec_timer = GLib.timeout_add(500, self._tick_recording)
+
+    def stop_recording(self):
+        if self.recorder and not self.recorder.stopping:
+            self.snap_sink.set_property("emit-signals", False)
+            self.rec_btn.set_sensitive(False)  # until the file is closed
+            self.recorder.stop()
+
+    def _on_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        rec = self.recorder
+        if sample and rec:
+            rec.push(sample)
+        return Gst.FlowReturn.OK
+
+    def _tick_recording(self):
+        if self.recorder and not self.recorder.stopping:
+            m, s = divmod(int(time.monotonic() - self.recorder.started), 60)
+            self.rec_time.set_label(f"{m}:{s:02d}")
+        return True
+
+    def _set_recording_ui(self, on):
+        # Changing either of these restarts the camera stream, which would cut the recording short.
+        self.mode_drop.set_sensitive(not on)
+        self.vcam_switch.set_sensitive(not on)
+        self.rec_btn.set_sensitive(True)
+        self.rec_icon.set_from_icon_name("media-playback-stop-symbolic" if on else "media-record-symbolic")
+        self.rec_time.set_visible(on)
+        self.rec_btn.set_tooltip_text("Stop recording (R)" if on else "Record video (R)")
+        (self.rec_btn.add_css_class if on else self.rec_btn.remove_css_class)("destructive-action")
+
+    def _on_recorded(self, path, error):
+        self.recorder = None
+        self.snap_sink.set_property("emit-signals", False)
+        GLib.source_remove(self.rec_timer)
+        self._set_recording_ui(False)
+        self.toast(f"Recording failed: {error}" if error else f"Saved {os.path.basename(path)}")
 
     def _open_snaps(self, *_):
         os.makedirs(SNAP_DIR, exist_ok=True)
@@ -815,7 +986,7 @@ class Link2Window(Adw.ApplicationWindow):
     def _build_output(self):
         group = Adw.PreferencesGroup(title="Output")
 
-        snap = Adw.SwitchRow(title="Mirror snapshots", subtitle="Save photos flipped, like the preview",
+        snap = Adw.SwitchRow(title="Mirror photos and videos", subtitle="Save them flipped, like the preview",
                              active=self.cfg.get("snap_mirror", False))
         snap.connect("notify::active", lambda sw, _p: self._set_cfg("snap_mirror", sw.get_active()))
         group.add(snap)
@@ -904,6 +1075,10 @@ class Link2Window(Adw.ApplicationWindow):
             self.center()
         elif k in ("s", "S"):
             self.snapshot()
+        elif k in ("r", "R"):
+            self.toggle_recording()
+        elif k == "F9":
+            self.panel_btn.set_active(not self.panel_btn.get_active())
         elif k in ("t", "T") and self.xu_worker:
             self.set_ai_mode(MODE_NORMAL if self.ai_mode == MODE_TRACKING else MODE_TRACKING)
         elif k in ("m", "M"):
@@ -915,6 +1090,8 @@ class Link2Window(Adw.ApplicationWindow):
         return True
 
     def _on_close(self, *_):
+        if self.recorder:
+            self.recorder.stop_and_wait()
         self.stop_pipeline()
         return False
 
